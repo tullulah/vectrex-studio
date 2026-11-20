@@ -225,7 +225,7 @@ const BUILTINS: &[Builtin] = &[
     Builtin { name: "JUKEBOX_LIVE", c_fn: "jukebox_live", args: &[], optional: 0, group: Juke },
     Builtin { name: "JUKEBOX_PROGRESS", c_fn: "jukebox_boot_progress", args: &[], optional: 0, group: Juke },
     Builtin { name: "JUKEBOX_REPORT", c_fn: "jukebox_report", args: &[], optional: 0, group: Juke },
-    Builtin { name: "MUSIC_TRACK", c_fn: "jukebox_play", args: &[Str], optional: 0, group: Juke },
+    Builtin { name: "MUSIC_TRACK", c_fn: "vpyj_track", args: &[Str, Int], optional: 1, group: Juke },
     Builtin { name: "SFX_PCM", c_fn: "vpyj_sfx", args: &[Int, Int, Int, Int], optional: 2, group: Juke },
     Builtin { name: "SFX_PCM_AT", c_fn: "vpyj_sfx_at", args: &[Int, Int, Int, Int, Int, Int, Int], optional: 0, group: Juke },
     Builtin { name: "SFX_PCM_MOVE", c_fn: "jukebox_voice_at", args: &[Int, Int, Int, Int], optional: 0, group: Juke },

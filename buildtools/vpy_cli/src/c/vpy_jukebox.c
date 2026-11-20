@@ -320,11 +320,16 @@ static int slot_for(const char *id)
     return s_cur == 0 ? 1 : 0;
 }
 
+/* MUSIC_TRACK("ID", 1): a track still in its slot comes back WHERE IT WAS LEFT, not from
+   the top (a stage's music after its mid-boss). Set by vpyj_track for that one call. */
+static int s_resume;
+
 static void start_in(int s, const char *id, int reuse)
 {
     slot_t *t = &s_slot[s];
     if (!reuse) { copy_id(t->id, id); t->state = SL_LOAD; t->len = 0; t->partial = 0; }
-    t->head = 0;                                    /* from the top again */
+    /* from the top again, unless resuming one whose decoder is still where it stopped */
+    if (!(reuse && s_resume)) t->head = 0;
     s_old = s_cur; s_cur = s;
     /* A cross-fade only when there is something to fade from: out of silence (nothing
        playing, or the music stopped) the new track starts at full, not swelling in. */
@@ -584,6 +589,14 @@ int32_t vpyj_dir(const char *d)
     return 0;
 }
 int32_t vpyj_mode(int m) { s_mode = m < 0 ? 0 : m > 2 ? 2 : m; return 0; }
+/* MUSIC_TRACK("ID"[, resume]) */
+int32_t vpyj_track(const char *id, int resume)
+{
+    s_resume = resume;
+    int32_t r = jukebox_play(id);
+    s_resume = 0;
+    return r;
+}
 void vpyj_frame(void) { jukebox_update(s_mode); }
 int  vpyj_sfx(int group, int voice, int gain, int loop) { return jukebox_sfx(group, voice, gain, loop); }
 /* fz: argument 5, in vpyx_args[0] */

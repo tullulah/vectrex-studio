@@ -695,7 +695,7 @@ Recorded music and effects off the SD card, out of the UVMC2's audio jack — th
 | `JUKEBOX_PROGRESS()` | 0..256: the effects pack, then the first track's head, loaded; 256 = ready (a loading bar) |
 | `JUKEBOX_LIVE()` | 1 while a track is playing or loading out of the jack |
 | `JUKEBOX_REPORT()` | One line of what the audio path is doing (jack, PSRAM, card, slots), as a string for the text builtins |
-| `MUSIC_TRACK("ID")` | Play `<dir>/ID.PCM`, cross-fading from the one playing; the same track carries on, so it is safe every frame. `""` fades to silence |
+| `MUSIC_TRACK("ID"[, resume])` | Play `<dir>/ID.PCM`, cross-fading from the one playing; the same track carries on, so it is safe every frame. `""` fades to silence. resume 1: a track still in memory comes back where it was left, not from the top |
 | `SFX_PCM(group, voice[, gain, loop])` | A clip of `group` on `voice` (it cuts what that voice played); gain 256 = full (0 = full), loop 1 for a hum. Returns 1 if it plays |
 | `SFX_PCM_AT(group, voice, gain, loop, x, y, z)` | The same, heard from a place in the world: quieter far off, in the ear on its side |
 | `SFX_PCM_MOVE(voice, x, y, z)` | Move a voice that is playing (a ship going by) |

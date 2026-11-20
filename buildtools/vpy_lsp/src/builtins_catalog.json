@@ -689,9 +689,9 @@
       ]
     },
     {
-      "doc": "Play <dir>/ID.PCM, cross-fading from the one playing; the same track carries on, so it is safe every frame. \"\" fades to silence",
+      "doc": "Play <dir>/ID.PCM, cross-fading from the one playing; the same track carries on, so it is safe every frame. \"\" fades to silence. resume 1: a track still in memory comes back where it was left, not from the top",
       "name": "MUSIC_TRACK",
-      "signature": "MUSIC_TRACK(\"ID\")",
+      "signature": "MUSIC_TRACK(\"ID\"[, resume])",
       "targets": [
         "m6809",
         "rp2350",
