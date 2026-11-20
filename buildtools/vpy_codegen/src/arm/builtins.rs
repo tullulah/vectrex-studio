@@ -239,7 +239,12 @@ fn emit_wait_recal() -> String {
     s.push_str("@ vpy_wait_recal() — BIOS trap: SYS_WAIT_RECAL\n");
     s.push_str(".global vpy_wait_recal\n.type vpy_wait_recal, %function\n.thumb_func\nvpy_wait_recal:\n");
     s.push_str("    svc     #1                      @ SYS_WAIT_RECAL\n");
-    s.push_str("    bx      lr\n\n");
+    // One more frame: what DRAW_ANIM measures its ticks in (see emit_draw_anim).
+    s.push_str("    ldr     r0, =VPY_FRAME_NO\n");
+    s.push_str("    ldr     r1, [r0]\n");
+    s.push_str("    add     r1, r1, #1\n");
+    s.push_str("    str     r1, [r0]\n");
+    s.push_str("    bx      lr\n    .ltorg\n\n");
     s
 }
 
@@ -2460,10 +2465,23 @@ fn emit_draw_anim() -> String {
     s.push_str("    subs    r8, r8, #1\n");
     s.push_str("    bne     dar_base_loop\n");
 
-    // Tick management
+    // Tick management. AT MOST ONE TICK PER FRAME: duration_ticks counts frames, not
+    // calls. A game draws the same animation for every enemy of a kind, and draws the
+    // title's three ships in one frame; each call took a tick, so the animation ran
+    // that many times too fast. The state remembers the frame it last advanced on
+    // (+4) and a second call in the same frame only draws.
     s.push_str("dar_tick:\n");
+    s.push_str("    ldr     r0, =VPY_FRAME_NO\n");
+    s.push_str("    ldr     r0, [r0]\n");
     s.push_str("    cmp     r7, #0\n");
-    s.push_str("    beq     dar_init_frame\n");
+    s.push_str("    bne     dar_started\n");
+    s.push_str("    str     r0, [r5, #4]                @ not started: this frame counts as its first\n");
+    s.push_str("    b       dar_init_frame              @ and frame 0's duration is loaded\n");
+    s.push_str("dar_started:\n");
+    s.push_str("    ldr     r1, [r5, #4]                @ the frame it last advanced on\n");
+    s.push_str("    cmp     r0, r1\n");
+    s.push_str("    beq     dar_draw_frame              @ already ticked this frame: just draw\n");
+    s.push_str("    str     r0, [r5, #4]\n");
     s.push_str("    subs    r7, r7, #1\n");
     s.push_str("    bgt     dar_draw\n");
 

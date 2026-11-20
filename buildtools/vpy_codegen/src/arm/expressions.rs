@@ -762,7 +762,7 @@ pub fn emit_call(
                 s.push_str("    mov     r4, #0                     @ mirror = 0\n");
             }
             s.push_str("    pop     {r2}\n    pop     {r1}\n    pop     {r0}\n");
-            s.push_str("    ldr     r3, =VPY_PLAYER_ANIM_STATE  @ per-entity anim state\n");
+            s.push_str(&format!("    ldr     r3, =_ANIM_{sym}_STATE  @ this animation's own state\n"));
             s.push_str("    bl      vpy_draw_anim\n");
             return Ok(s);
         }

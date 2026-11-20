@@ -1559,6 +1559,18 @@ fn compile_vanim_for_arm(resource: &VanimResource, asset_name: &str) -> String {
         }
         s.push_str("    .byte 0  @ inline_path_count (paths converted to synthetic vec_refs)\n");
     }
+    // THE ANIMATION'S OWN STATE, one per animation and not one for the whole game. It
+    // was a single VPY_PLAYER_ANIM_STATE shared by every DRAW_ANIM: each call took a tick
+    // off it, so three anims drawn a frame ran three times too fast, every sock on the
+    // screen sped the socks up, and anims of different lengths shared a frame index
+    // (picnic_panic, 2026-11-20: duration_ticks 50 changed frame every 19 frames).
+    // +0 frame_idx (u8), +1 ticks_left (u8), +4 the VPY_FRAME_NO it last advanced on.
+    // .bss: zero at start where the target zeroes it, and harmless where it does not
+    // (vpy_draw_anim clamps a stale frame_idx; a garbage tick count waits at most once).
+    s.push_str(&format!(".pushsection .bss._ANIM_{sym}_STATE, \"aw\", %nobits\n"));
+    s.push_str(".balign 4\n");
+    s.push_str(&format!(".global _ANIM_{sym}_STATE\n_ANIM_{sym}_STATE:\n    .space 8\n"));
+    s.push_str(".popsection\n");
     s.push('\n');
     s
 }
@@ -1590,6 +1602,20 @@ mod tests {
             ] }
         ]
     }"#;
+
+    /// Every animation has its OWN state in .bss: one state shared by all DRAW_ANIMs
+    /// made each call take a tick (picnic_panic: 3 ships drawn = 3x too fast).
+    #[test]
+    fn test_vanim_has_its_own_state() {
+        let json = r#"{"version":"1.0","name":"fly","loop":true,"base_refs":[],
+            "frames":[{"index":0,"duration_ticks":50,"vec_refs":["a"],"paths":[]},
+                      {"index":1,"duration_ticks":50,"vec_refs":["b"],"paths":[]}]}"#;
+        let res: VanimResource = serde_json::from_str(json).unwrap();
+        let asm = compile_vanim_for_arm(&res, "fly");
+        assert!(asm.contains(".pushsection .bss._ANIM_FLY_STATE"), "state not in .bss:\n{asm}");
+        assert!(asm.contains("_ANIM_FLY_STATE:\n    .space 8"), "state is not 8 bytes:\n{asm}");
+        assert!(asm.contains(".byte 50, 1  @ duration_ticks"), "duration lost:\n{asm}");
+    }
 
     #[test]
     fn test_compile_vrec_table_layout() {

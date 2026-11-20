@@ -621,7 +621,7 @@ The tables of this section are the doc lines of `vpy_cli builtins` (and so of th
 
 | Function | Description |
 |----------|-------------|
-| `DRAW_ANIM("name", x, y[, mirror[, scale[, speed]]])` | Draw the current frame of a `.vanim` and advance it; call it every frame. `scale` `$7F` = normal size |
+| `DRAW_ANIM("name", x, y[, mirror[, scale[, speed]]])` | Draw the current frame of a `.vanim` and advance it. Each animation has its own clock and it advances at most one tick per frame, however many times it is drawn (twelve enemies drawn with one animation move together, at its `duration_ticks`); it only advances on frames it is drawn. `scale` `$7F` = normal size |
 | `DRAW_RECORDING("name", x, y, scale, frame)` | Draw frame `frame` (wrapped) of a `.vrec` recording; `scale` 128 = 100% |
 
 ### Text & Debug

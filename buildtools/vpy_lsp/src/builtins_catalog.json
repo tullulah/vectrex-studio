@@ -185,7 +185,7 @@
       ]
     },
     {
-      "doc": "Draw the current frame of a .vanim and advance it; call it every frame. scale $7F = normal size",
+      "doc": "Draw the current frame of a .vanim and advance it. Each animation has its own clock and it advances at most one tick per frame, however many times it is drawn (twelve enemies drawn with one animation move together, at its duration_ticks); it only advances on frames it is drawn. scale $7F = normal size",
       "name": "DRAW_ANIM",
       "signature": "DRAW_ANIM(\"name\", x, y[, mirror[, scale[, speed]]])",
       "targets": [
