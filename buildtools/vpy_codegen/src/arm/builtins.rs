@@ -192,6 +192,21 @@ fn emit_sd_builtins() -> String {
     s.push_str(".global vpy_sd_name\n.type vpy_sd_name, %function\n.thumb_func\nvpy_sd_name:\n");
     s.push_str("    svc     #18                     @ SYS_SD_NAME\n");
     s.push_str("    bx      lr\n\n");
+    // THE MENU'S CATALOGUE (the cart BIOS reads menu/games.txt): categories are the makers,
+    // SD_SET_CAT(c) makes c's games the view that SD_FILE_COUNT / SD_FILE_NAME /
+    // DRAW_SD_PREVIEW / LAUNCH_GAME index, and SD_GAME_INFO(i, f) is a string of the view's
+    // i-th game: 0 year, 1 genre, 2 players, 3 maker. An older BIOS answers 0 (no-op svc).
+    for (name, num, sys, doc) in [
+        ("vpy_sd_cat_count", 31, "SYS_SD_CAT_COUNT", "() -> r0 = categories"),
+        ("vpy_sd_cat_name", 32, "SYS_SD_CAT_NAME", "(r0=category) -> r0 = ptr to its name"),
+        ("vpy_sd_set_cat", 33, "SYS_SD_SET_CAT", "(r0=category) -> r0 = games in it"),
+        ("vpy_sd_game_info", 34, "SYS_SD_GAME_INFO", "(r0=index, r1=field) -> r0 = ptr"),
+    ] {
+        s.push_str(&format!("@ {name}{doc} — BIOS trap: {sys}\n"));
+        s.push_str(&format!(".global {name}\n.type {name}, %function\n.thumb_func\n{name}:\n"));
+        s.push_str(&format!("    svc     #{num:<24}@ {sys}\n"));
+        s.push_str("    bx      lr\n\n");
+    }
     // DRAW_SD_PREVIEW(index, x, y, scale): play the SD .vrec preview for game
     // `index` inside a box at (x,y). IDE-emulator only for now — on real HW the
     // svc is unhandled (no-op) until precompiled binary previews exist.

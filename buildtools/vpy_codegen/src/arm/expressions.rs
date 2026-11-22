@@ -414,6 +414,11 @@ pub fn emit_call(
         // SD card game list (BIOS serves the data; VPy owns presentation)
         "SD_FILE_COUNT"          => "vpy_sd_count",
         "SD_FILE_NAME"           => "vpy_sd_name",
+        // the menu's catalogue (cart BIOS: menu/games.txt, one view per maker)
+        "SD_CAT_COUNT"           => "vpy_sd_cat_count",
+        "SD_CAT_NAME"            => "vpy_sd_cat_name",
+        "SD_SET_CAT"             => "vpy_sd_set_cat",
+        "SD_GAME_INFO"           => "vpy_sd_game_info",
         "DRAW_SD_PREVIEW"        => "vpy_draw_sd_preview",
         "LAUNCH_GAME"            => "vpy_launch_game",
         "CALIBRATE"              => "vpy_calibrate",

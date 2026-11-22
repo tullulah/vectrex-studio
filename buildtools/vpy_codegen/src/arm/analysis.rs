@@ -68,7 +68,8 @@ const GROUPS: &[(&str, &[&str], &[&str])] = &[
     ("PLAY_SAMPLE",     &["PLAY_SAMPLE"],       &[]),
     ("SAMPLE_POS",      &["SAMPLE_POS"],        &[]),
     // SD card game list: SVC stubs only (svc #17 SYS_SD_COUNT, #18 SYS_SD_NAME).
-    ("SD",              &["SD_FILE_COUNT", "SD_FILE_NAME", "DRAW_SD_PREVIEW", "LAUNCH_GAME", "CALIBRATE"], &[]),
+    ("SD",              &["SD_FILE_COUNT", "SD_FILE_NAME", "DRAW_SD_PREVIEW", "LAUNCH_GAME", "CALIBRATE",
+                          "SD_CAT_COUNT", "SD_CAT_NAME", "SD_SET_CAT", "SD_GAME_INFO"], &[]),
     // _SIN_TABLE data + smul_lut (smul_lut reads _SIN_TABLE).
     ("SIN_TABLE",       &[],                    &[]),
     // vpy_sin / vpy_cos: read _SIN_TABLE directly.
