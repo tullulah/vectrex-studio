@@ -56,6 +56,12 @@ struct Gen<'a> {
     music: BTreeSet<String>,
     mesh_data: BTreeSet<String>,
     scenes: BTreeSet<String>,
+    /// LOAD_LEVEL's and SPAWN_ENEMIES' levels, DRAW_ANIM's, PLAY_NOTE's and DRAW_RECORDING's assets
+    levels: BTreeSet<String>,
+    enemy_levels: BTreeSet<String>,
+    anims: BTreeSet<String>,
+    instrs: BTreeSet<String>,
+    recs: BTreeSet<String>,
     /// prototypes of the C functions the builtins call (name → arity)
     externs: BTreeMap<String, usize>,
     tmp: usize,
@@ -96,6 +102,77 @@ fn c_string(s: &str) -> String {
 
 fn asset_sym(name: &str) -> String {
     name.to_uppercase().replace(['-', ' ', '.'], "_")
+}
+
+/// DRAW_ANIM on libvpy's descriptor (vpy.c, vpy_draw_anim), with a state per .vanim that takes one
+/// tick a frame: libvpy shares ONE cursor between every call, so three animations drawn in a
+/// frame ran three times too fast -- what the ARM backend fixed in ab668caa. Same tick, advance,
+/// loop and freeze as vpy_draw_anim, line for line.
+const ANIM_C: &str = r#"
+typedef struct { int fi, tl; uint32_t last; } VpycAnim;
+static uint32_t vpyc_frame;
+static int vpyc_u16(const unsigned char *p) { return (int)((uint16_t)p[0] | ((uint16_t)p[1] << 8)); }
+static __attribute__((unused)) void vpyc_draw_anim(VpycAnim *st, const unsigned char *anim,
+                           const unsigned char *const *sprites, int32_t x, int32_t y, int32_t mirror)
+{
+    int fc = anim[0], loop = anim[1], nb = anim[2], mir = mirror ? 1 : 0;
+    if (fc <= 0) return;
+    const unsigned char *offs = anim + 4 + nb * 2;
+    for (int b = 0; b < nb; b++) {
+        const unsigned char *v = sprites[vpyc_u16(anim + 4 + b * 2)];
+        if (v) vpy_draw_vector_ex(v, x, y, mir, 0);
+    }
+    if (st->last != vpyc_frame || st->tl == 0) {
+        st->last = vpyc_frame;
+        if (st->tl == 0) {
+            st->fi = 0;
+            st->tl = anim[vpyc_u16(offs)];
+            if (st->tl < 1) st->tl = 1;
+        } else if (--st->tl <= 0) {
+            if (++st->fi >= fc) {
+                if (loop) st->fi = 0;
+                else { st->fi = fc - 1; st->tl = 1; goto draw; }
+            }
+            st->tl = anim[vpyc_u16(offs + st->fi * 2)];
+            if (st->tl < 1) st->tl = 1;
+        }
+    }
+draw:;
+    const unsigned char *fp = anim + vpyc_u16(offs + st->fi * 2);
+    for (int k = 0; k < fp[1]; k++) {
+        const unsigned char *v = sprites[vpyc_u16(fp + 2 + k * 2)];
+        if (v) vpy_draw_vector_ex(v, x, y, mir, 0);
+    }
+}
+"#;
+
+thread_local! {
+    /// The C functions a builtin may call that return void (set_c_prototypes).
+    static VOID_FNS: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
+}
+
+/// THE C FUNCTIONS THAT RETURN VOID, read off their prototypes: vpy_cli passes the runtime it
+/// ships (vpy3d_bridge.c, vpy_jukebox.c, vpy_save.c) and the pinned SDK's vpy-c/include/*.h.
+/// A builtin's C function was declared `int32_t f(int32_t...)` whatever it returned; on ARM a
+/// void function's r0 is just ignored, but WebAssembly checks every direct call against the
+/// definition's signature and traps (picnic_panic's web build: vpyx_bone_init). A void one is
+/// now declared void and called as `(f(...), 0)`.
+pub fn set_c_prototypes(text: &str) {
+    let mut set = std::collections::HashSet::new();
+    for line in text.lines() {
+        let t = line.trim_start();
+        let Some(rest) = t.strip_prefix("void ") else { continue };
+        let rest = rest.trim_start();
+        let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+        if !name.is_empty() && rest[name.len()..].trim_start().starts_with('(') {
+            set.insert(name);
+        }
+    }
+    VOID_FNS.with(|v| *v.borrow_mut() = set);
+}
+
+fn returns_void(f: &str) -> bool {
+    VOID_FNS.with(|v| v.borrow().contains(f))
 }
 
 fn bytes_c(name: &str, bytes: &[u8]) -> String {
@@ -339,6 +416,9 @@ impl<'a> Gen<'a> {
         self.need(c_fn, vals.len().min(4));
         if vals.len() <= 4 {
             // nothing goes through vpyx_args[]: a plain call
+            if returns_void(c_fn) {
+                return format!("({c_fn}({}), (int32_t)0)", vals.join(", "));
+            }
             return format!("((int32_t){c_fn}({}))", vals.join(", "));
         }
         let mut s = String::from("({ ");
@@ -353,7 +433,12 @@ impl<'a> Gen<'a> {
             let _ = write!(s, "vpyx_args[{}] = {t}; ", k - 4);
         }
         let regs: Vec<&String> = names.iter().take(4).collect();
-        let _ = write!(s, "(int32_t){c_fn}({}); }})", regs.iter().map(|x| x.as_str()).collect::<Vec<_>>().join(", "));
+        let regs = regs.iter().map(|x| x.as_str()).collect::<Vec<_>>().join(", ");
+        if returns_void(c_fn) {
+            let _ = write!(s, "{c_fn}({regs}); (int32_t)0; }})");
+        } else {
+            let _ = write!(s, "(int32_t){c_fn}({regs}); }})");
+        }
         s
     }
 
@@ -402,6 +487,25 @@ impl<'a> Gen<'a> {
             ("RAND", "vpy_rand", 0, true),
             ("RAND_RANGE", "vpy_rand_range", 2, true),
             ("BEEP", "vpy_beep", 1, false),
+            // the level and its camera, the enemies (vpy.h; the data: LOAD_LEVEL, SPAWN_ENEMIES)
+            ("SHOW_LEVEL", "vpy_show_level", 0, false),
+            ("UPDATE_LEVEL", "vpy_update_level", 0, false),
+            ("SET_CAMERA_X", "vpy_set_camera_x", 1, false),
+            ("SET_CAMERA_Y", "vpy_set_camera_y", 1, false),
+            ("GET_CAMERA_X", "vpy_get_camera_x", 0, true),
+            ("GET_CAMERA_Y", "vpy_get_camera_y", 0, true),
+            ("GET_LEVEL_FLOOR_Y", "vpy_get_level_floor_y", 0, true),
+            ("UPDATE_ENEMIES", "vpy_update_enemies", 0, false),
+            ("DRAW_ENEMIES", "vpy_draw_enemies", 0, false),
+            ("KILL_ENEMY", "vpy_kill_enemy", 1, false),
+            ("GET_ENEMY_ACTIVE", "vpy_get_enemy_active", 1, true),
+            ("GET_ENEMY_X", "vpy_get_enemy_x", 1, true),
+            ("GET_ENEMY_Y", "vpy_get_enemy_y", 1, true),
+            ("GET_ENEMY_STATE", "vpy_get_enemy_state", 1, true),
+            ("SET_ENEMY_X", "vpy_set_enemy_x", 2, false),
+            ("SET_ENEMY_Y", "vpy_set_enemy_y", 2, false),
+            ("SET_ENEMY_STATE", "vpy_set_enemy_state", 2, false),
+            ("SET_ENEMY_DIR", "vpy_set_enemy_dir", 2, false),
         ];
         if let Some(&(_, f, k, value)) = PLAIN.iter().find(|p| p.0 == u) {
             if !want(self, k) {
@@ -514,6 +618,65 @@ impl<'a> Gen<'a> {
                     "0".into()
                 }
             },
+            // A LEVEL: its position-independent image and the table of the .vec its objects draw
+            // (levelres::compile_vplay_file_to_c_bytes, as `compile-asset <x>.vplay --format c`).
+            "LOAD_LEVEL" => {
+                if !want(self, 1) {
+                    return "0".into();
+                }
+                let Some(name) = self.asset_name(info, 0, AssetType::Level, "level") else { return "0".into() };
+                self.levels.insert(name.to_string());
+                let s = asset_sym(name);
+                format!("(vpy_load_level({s}_level, {s}_level_sprites), 0)")
+            }
+            // A level's enemies: the image vpy_spawn_enemies reads and its sprite table
+            // (levelres::compile_enemies_to_c_bytes, the same bytes as the PiTrex build's).
+            "SPAWN_ENEMIES" => {
+                if !want(self, 1) {
+                    return "0".into();
+                }
+                let Some(name) = self.asset_name(info, 0, AssetType::Level, "level") else { return "0".into() };
+                self.enemy_levels.insert(name.to_string());
+                let s = asset_sym(name);
+                format!("(vpy_spawn_enemies({s}_enemies, {s}_enemy_sprites), 0)")
+            }
+            // DRAW_ANIM(name, x, y[, mirror[, scale[, speed]]]): its own state, one tick a frame
+            // (vpyc_draw_anim below). SCALE AND SPEED ARE NOT HONOURED HERE: libvpy draws a .vec
+            // at its own size (draw_vec_stream takes no scale) and ticks once a frame. Their
+            // arguments are still evaluated, for their side effects; the picture is unscaled.
+            "DRAW_ANIM" => {
+                if !(3..=6).contains(&n) {
+                    self.err(line, format!("`DRAW_ANIM()` takes 3 to 6 arguments, got {n}"));
+                    return "0".into();
+                }
+                let Some(name) = self.asset_name(info, 0, AssetType::Animation, "animation") else { return "0".into() };
+                self.anims.insert(name.to_string());
+                let s = asset_sym(name);
+                let (x, y) = (arg(self, 1), arg(self, 2));
+                let m = if n == 4 { arg(self, 3) } else { "0".into() };
+                let rest: Vec<String> = (4..n).map(|i| format!("(void)({}), ", arg(self, i))).collect();
+                format!("({}vpyc_draw_anim(&{s}_anim_state, {s}_anim, {s}_anim_sprites, {x}, {y}, {m}), 0)", rest.join(""))
+            }
+            "PLAY_NOTE" => {
+                if !want(self, 3) {
+                    return "0".into();
+                }
+                let Some(name) = self.asset_name(info, 0, AssetType::Instrument, "instrument") else { return "0".into() };
+                self.instrs.insert(name.to_string());
+                let s = asset_sym(name);
+                let (ch, note) = (arg(self, 1), arg(self, 2));
+                format!("(vpy_play_note({s}_instr, {ch}, {note}), 0)")
+            }
+            "DRAW_RECORDING" => {
+                if !want(self, 5) {
+                    return "0".into();
+                }
+                let Some(name) = self.asset_name(info, 0, AssetType::Recording, "recording") else { return "0".into() };
+                self.recs.insert(name.to_string());
+                let s = asset_sym(name);
+                let a: Vec<String> = (1..5).map(|i| arg(self, i)).collect();
+                format!("(vpy_draw_recording({s}_vrec, {}), 0)", a.join(", "))
+            }
             // the frame's housekeeping: vpy_run does it every frame already
             "WAIT_RECAL" | "UPDATE_BUTTONS" | "AUDIO_UPDATE" | "MUSIC_UPDATE" => "0".into(),
             _ => {
@@ -851,6 +1014,11 @@ pub fn generate_c(module: &Module, assets: &[AssetInfo]) -> Result<GeneratedC, S
         music: BTreeSet::new(),
         mesh_data: BTreeSet::new(),
         scenes: BTreeSet::new(),
+        levels: BTreeSet::new(),
+        enemy_levels: BTreeSet::new(),
+        anims: BTreeSet::new(),
+        instrs: BTreeSet::new(),
+        recs: BTreeSet::new(),
         externs: BTreeMap::new(),
         tmp: 0,
         errors: Vec::new(),
@@ -1118,11 +1286,93 @@ pub fn generate_c(module: &Module, assets: &[AssetInfo]) -> Result<GeneratedC, S
         asset_c.push_str(&bytes_c(&format!("{}_vmesh", asset_sym(name)), &b));
     }
     asset_c.push_str(&scene_tables);
-    for name in &g.vecs {
+    // Levels, enemies and animations draw .vec arrays through a table of pointers: their sprite
+    // names join the .vec set, and the tables go after the arrays they point at.
+    let mut vec_names: BTreeSet<String> = g.vecs.clone();
+    let mut tables = String::new();
+    let vec_of = |sym_or_name: &str| -> Option<String> {
+        // a sprite named by its asset name, or by the assembly symbol `_{NAME}_VEC`
+        assets
+            .iter()
+            .filter(|a| a.asset_type == AssetType::Vector)
+            .find(|a| a.name == sym_or_name || format!("_{}_VEC", asset_sym(&a.name)) == sym_or_name)
+            .map(|a| a.name.clone())
+    };
+    for name in &g.levels {
+        let path = path_of(AssetType::Level, name).ok_or_else(|| format!("level \"{name}\" not found"))?;
+        let (b, sprites) =
+            crate::levelres::compile_vplay_file_to_c_bytes(&path).map_err(|e| format!("level \"{name}\": {e}"))?;
+        asset_c.push_str(&bytes_c(&format!("{}_level", asset_sym(name)), &b));
+        let mut list = Vec::new();
+        for sp in &sprites {
+            let v = vec_of(sp).ok_or_else(|| format!("level \"{name}\": sprite \"{sp}\" has no .vec"))?;
+            list.push(format!("{}_vec", asset_sym(&v)));
+            vec_names.insert(v);
+        }
+        if list.is_empty() {
+            list.push("0".into());
+        }
+        let _ = writeln!(tables, "static const unsigned char *const {}_level_sprites[] = {{ {} }};", asset_sym(name), list.join(", "));
+    }
+    for name in &g.enemy_levels {
+        let path = path_of(AssetType::Level, name).ok_or_else(|| format!("level \"{name}\" not found"))?;
+        let (b, syms, blobs) =
+            crate::levelres::compile_enemies_to_c_bytes(&path).map_err(|e| format!("enemies of \"{name}\": {e}"))?;
+        asset_c.push_str(&bytes_c(&format!("{}_enemies", asset_sym(name)), &b));
+        let blob_c = |sym: &str| format!("ex_{}", sym.trim_start_matches('_').to_lowercase());
+        for (sym, bytes) in &blobs {
+            asset_c.push_str(&bytes_c(&blob_c(sym), bytes));
+        }
+        let mut list = Vec::new();
+        for sym in &syms {
+            if let Some(v) = vec_of(sym) {
+                list.push(format!("{}_vec", asset_sym(&v)));
+                vec_names.insert(v);
+            } else if blobs.iter().any(|(s, _)| s == sym) {
+                list.push(blob_c(sym));
+            } else {
+                return Err(format!("enemies of \"{name}\": sprite {sym} is neither a .vec nor a blob"));
+            }
+        }
+        if list.is_empty() {
+            list.push("0".into());
+        }
+        let _ = writeln!(tables, "static const unsigned char *const {}_enemy_sprites[] = {{ {} }};", asset_sym(name), list.join(", "));
+    }
+    for name in &g.anims {
+        let path = path_of(AssetType::Animation, name).ok_or_else(|| format!("animation \"{name}\" not found"))?;
+        let res = crate::animres::VanimResource::load(&path).map_err(|e| format!("animation \"{name}\": {e}"))?;
+        let (b, sprites) = res.compile_to_c_bytes().map_err(|e| format!("animation \"{name}\": {e}"))?;
+        asset_c.push_str(&bytes_c(&format!("{}_anim", asset_sym(name)), &b));
+        let mut list = Vec::new();
+        for sp in &sprites {
+            let v = vec_of(sp).ok_or_else(|| format!("animation \"{name}\": frame \"{sp}\" has no .vec"))?;
+            list.push(format!("{}_vec", asset_sym(&v)));
+            vec_names.insert(v);
+        }
+        if list.is_empty() {
+            list.push("0".into());
+        }
+        let _ = writeln!(tables, "static const unsigned char *const {}_anim_sprites[] = {{ {} }};", asset_sym(name), list.join(", "));
+        let _ = writeln!(tables, "static VpycAnim {}_anim_state;", asset_sym(name));
+    }
+    for name in &g.instrs {
+        let path = path_of(AssetType::Instrument, name).ok_or_else(|| format!("instrument \"{name}\" not found"))?;
+        let r = crate::instrres::InstrResource::load(&path).map_err(|e| format!("instrument \"{name}\": {e}"))?;
+        asset_c.push_str(&bytes_c(&format!("{}_instr", asset_sym(name)), &r.compile_to_bytes()));
+    }
+    for name in &g.recs {
+        let path = path_of(AssetType::Recording, name).ok_or_else(|| format!("recording \"{name}\" not found"))?;
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("recording \"{name}\": {e}"))?;
+        let b = crate::vrec_chain::compile_vrec_json_to_rom_table(&text).map_err(|e| format!("recording \"{name}\": {e}"))?;
+        asset_c.push_str(&bytes_c(&format!("{}_vrec", asset_sym(name)), &b));
+    }
+    for name in &vec_names {
         let path = path_of(AssetType::Vector, name).ok_or_else(|| format!("vector \"{name}\" not found"))?;
         let b = crate::pitrex::assets::compile_vec_file_to_bytes(&path).map_err(|e| format!("vector \"{name}\": {e}"))?;
         asset_c.push_str(&bytes_c(&format!("{}_vec", asset_sym(name)), &b));
     }
+    asset_c.push_str(&tables);
     for name in &g.sfx {
         let path = path_of(AssetType::Sfx, name).ok_or_else(|| format!("sound effect \"{name}\" not found"))?;
         let b = crate::pitrex::assets::compile_vsfx_file_to_bytes(&path).map_err(|e| format!("sfx \"{name}\": {e}"))?;
@@ -1143,11 +1393,13 @@ pub fn generate_c(module: &Module, assets: &[AssetInfo]) -> Result<GeneratedC, S
     c.push_str("extern int32_t vpyx_args[12];\n");
     for (f, arity) in &g.externs {
         let args = vec!["int32_t"; *arity].join(", ");
-        let _ = writeln!(c, "extern int32_t {f}({});", if args.is_empty() { "void".to_string() } else { args });
+        let ret = if returns_void(f) { "void" } else { "int32_t" };
+        let _ = writeln!(c, "extern {ret} {f}({});", if args.is_empty() { "void".to_string() } else { args });
     }
     if uses_jukebox {
         c.push_str("void vpyj_frame(void);\n");
     }
+    c.push_str(ANIM_C);
     c.push_str("\n/* ---- assets ---- */\n");
     c.push_str(&asset_c);
     c.push_str("\n/* ---- globals ---- */\n");
@@ -1164,6 +1416,7 @@ pub fn generate_c(module: &Module, assets: &[AssetInfo]) -> Result<GeneratedC, S
         c.push_str("    F_MAIN();\n");
     }
     c.push_str("}\n\nstatic void vpy_loop(void)\n{\n");
+    c.push_str("    vpyc_frame++;      /* DRAW_ANIM: each animation ticks once a frame */\n");
     if uses_jukebox {
         c.push_str("    vpyj_frame();      /* the jukebox: a slice more of the card, the jack topped up */\n");
     }

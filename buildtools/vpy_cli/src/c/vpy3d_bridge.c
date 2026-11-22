@@ -51,7 +51,10 @@ int32_t vpyx_args[12];
 /* vpyx_call: every builtin's call from VPy code goes through here, its C function in r12
    and its arguments in r0-r3 (and vpyx_args[]) -- SP aligned to 8 bytes as the AAPCS asks,
    whatever the expression being evaluated had pushed, then put back. (Weak: both
-   vpy3d_bridge.c and vpy_jukebox.c carry it, either may be in the image alone.) */
+   vpy3d_bridge.c and vpy_jukebox.c carry it, either may be in the image alone.) ARM only: the
+   C backend calls the vpyx_* functions directly, and a host build (the web player's WASM)
+   has no r12 to call through. */
+#if defined(__arm__)
 __attribute__((naked, weak)) void vpyx_call(void)
 {
     __asm volatile(
@@ -63,6 +66,7 @@ __attribute__((naked, weak)) void vpyx_call(void)
         "mov sp, r4\n"
         "pop {r4, pc}\n");
 }
+#endif
 
 /* ---- what vpy3d calls in libvpy (when libvpy itself is not linked) ------- */
 #ifndef VPYX_LIBVPY

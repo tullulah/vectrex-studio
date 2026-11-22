@@ -2135,6 +2135,7 @@ fn build_rp2350_c(
     vpy_codegen::validate::check_array_literals(unified).map_err(|e| anyhow::anyhow!("{e}"))?;
     vpy_codegen::arm::three_d::check(unified, &assets, "rp2350-c").map_err(|e| anyhow::anyhow!("{e}"))?;
     vpy_codegen::validate::check_array_types(unified, "rp2350").map_err(|e| anyhow::anyhow!("{e}"))?;
+    vpy_codegen::cgen::set_c_prototypes(&c_prototypes(input));
     let c = vpy_codegen::cgen::generate_c(unified, &assets)
         .map_err(|e| anyhow::anyhow!("RP2350 C codegen failed:\n{e}"))?;
     println!("  {} Generated {} bytes of C", "✓".green(), c.c_source.len());
@@ -2285,6 +2286,27 @@ fn build_rp2350_c(
 
 /// The C side of VPy's 3D builtins (vpy_codegen arm/three_d.rs emits the calls).
 const VPY3D_BRIDGE_C: &str = include_str!("c/vpy3d_bridge.c");
+
+/// What the C backend reads to know which builtins' C functions return void (cgen.rs,
+/// set_c_prototypes): the runtime vpy_cli ships, and the pinned SDK's vpy-c headers when the
+/// project has one (vpyfx, vpysoft, vpy3d... are called directly by some builtins).
+fn c_prototypes(input: &Path) -> String {
+    let mut t = format!("{VPY3D_BRIDGE_C}\n{VPY_JUKEBOX_C}\n{VPY_SAVE_C}\n");
+    if let Ok(sdk) = find_uvm2_sdk_dir(input) {
+        let root = sdk.dir.parent().map(Path::to_path_buf).unwrap_or_else(|| sdk.dir.clone());
+        if let Ok(rd) = std::fs::read_dir(root.join("vpy-c").join("include")) {
+            for e in rd.flatten() {
+                if e.path().extension().and_then(|x| x.to_str()) == Some("h") {
+                    if let Ok(h) = std::fs::read_to_string(e.path()) {
+                        t.push_str(&h);
+                        t.push('\n');
+                    }
+                }
+            }
+        }
+    }
+    t
+}
 const VPY_JUKEBOX_C: &str = include_str!("c/vpy_jukebox.c");
 const VPY_SAVE_C: &str = include_str!("c/vpy_save.c");
 const VPY_FAULT_C: &str = include_str!("c/vpy_fault.c");
@@ -2369,6 +2391,7 @@ fn cmd_build_uvm2(input: &PathBuf, output: Option<PathBuf>, verbose: bool) -> Re
         vpy_codegen::validate::check_array_literals(&unified).map_err(|e| anyhow::anyhow!("{e}"))?;
         vpy_codegen::arm::three_d::check(&unified, &assets, "uvm2").map_err(|e| anyhow::anyhow!("{e}"))?;
         vpy_codegen::validate::check_array_types(&unified, "uvm2").map_err(|e| anyhow::anyhow!("{e}"))?;
+        vpy_codegen::cgen::set_c_prototypes(&c_prototypes(input));
         let c = vpy_codegen::cgen::generate_c(&unified, &assets)
             .map_err(|e| anyhow::anyhow!("UVM2 C codegen failed:\n{e}"))?;
         println!("  {} Generated {} bytes of C", "✓".green(), c.c_source.len());
