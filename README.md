@@ -124,4 +124,23 @@ examples/       # Example VPy programs
 
 ## License
 
-MIT
+The repository has two licenses, by directory:
+
+| part | license |
+|---|---|
+| everything outside `ide/`: the VPy compiler and build tools (`buildtools/`), the language server, the VS Code extension, the docs and the examples' code | **MIT**, © 2025-2026 Daniel Ferrer: [LICENSE](LICENSE) |
+| `ide/`: the Vectrex Studio app (Electron + frontend) | **GNU GPL v3.0 or later**: [ide/LICENSE](ide/LICENSE) |
+
+The IDE is GPL because its emulator is **JSVecX** (raz0red, after VecX by Valavan
+Manohararajah), which is GPL-3.0, and the app is distributed with it inside.
+The compiler and the runtime it puts into your binaries are MIT, so **games built
+with Vectrex Studio can use any license you like**.
+
+Files under `ide/` that Daniel Ferrer wrote alone and that are not derived from
+JSVecX are also available under MIT, so they can be reused outside the IDE.
+
+Some material is not ours and keeps its own terms: the PiTrex SDK copy (including
+**bcm2835**, GPL v2), **lwtools** and **FFmpeg** (separate GPL v3 programs), and the
+Vectrex BIOS, the cartridge ROMs, the overlays, the reference documentation and
+some example assets, which belong to their owners. All of it, with authors and
+licenses, is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

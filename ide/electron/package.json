@@ -12,7 +12,7 @@
     "type": "git",
     "url": "https://github.com/tullulah/vectrex-studio.git"
   },
-  "license": "MIT",
+  "license": "GPL-3.0-or-later",
   "main": "dist/main.js",
   "type": "commonjs",
   "scripts": {
@@ -49,7 +49,7 @@
   "build": {
     "appId": "com.vectrex.vpy-ide",
     "productName": "Vectrex Studio",
-    "copyright": "Copyright © 2025 Daniel Ferrer",
+    "copyright": "Copyright © 2025-2026 Daniel Ferrer",
     "directories": {
       "output": "dist",
       "buildResources": "build"
