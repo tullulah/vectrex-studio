@@ -3,6 +3,7 @@
   "displayName": "VPy Vectrex Tools",
   "description": "Prototype language support (syntax + LSP client) for pseudo-python Vectrex files (.vpy).",
   "version": "0.0.4",
+  "license": "MIT",
   "publisher": "localdev",
   "repository": {
     "type": "git",

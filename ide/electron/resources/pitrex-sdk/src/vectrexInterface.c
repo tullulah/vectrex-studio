@@ -340,7 +340,7 @@ uint8_t calibrationValue;       // tut calibration
 int currentMarkedMenu = 0;
 int menuOffset = 0;
 
-CrankyFlags crankyFlag;         // cranky should be checked during calibration! In "VecFever" terms cranky off = burst modus
+CrankyFlags crankyFlag;         // cranky should be checked during calibration!
 int beamOffBetweenConsecutiveDraws;
 unsigned int resetToZeroDifMax;
 
@@ -3166,7 +3166,7 @@ void handleVectorRequest (int type, int x, int y) {
 unsigned char v_settingsBlob[V_SETTINGS_SIZE];
 
 typedef struct {
-  int8_t crankyFlag;            // boolean: cranky should be checked during calibration! In "VecFever" terms cranky off = burst modus
+  int8_t crankyFlag;            // boolean: cranky should be checked during calibration!
   unsigned int Vec_Rfrsh;       // 30000 cylces (vectrex) = $7530, little endian = $3075
   int optimizationON;
   uint8_t calibrationValue;     // tut calibration
