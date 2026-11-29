@@ -40,6 +40,7 @@ Key options:
 | `--budget N` | max segments per frame (Vectrex vector budget, default 200) |
 | `--min-area PX²` | drop contours smaller than this (kills noise) |
 | `--intensity 0-127` | beam brightness |
+| `--smooth PX` / `--step PX` | instead of `--epsilon`: trace the frame blurred by PX (a steady edge) at 4x its size and cut every contour into strokes of STEP px, all alike, from its topmost point, the shapes in the same order every frame. On a Vectrex each joint is a dot where the beam waits for the next stroke: alike, they spread evenly instead of jumping between frames. Bad Apple at 30 fps: `--smooth 1 --step 14` |
 | `--max-frames N` | limit frames (for quick tests) |
 
 ### Bad Apple

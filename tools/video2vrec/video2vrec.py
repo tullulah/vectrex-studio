@@ -127,6 +127,53 @@ def on_same_border(p0, p1, w, h, margin):
     return left or right or top or bottom
 
 
+# THE SMOOTH, STEADY CONTOUR (--smooth / --step). A traced pixel edge is a staircase, and
+# Douglas-Peucker picks its vertices off that staircase: a pixel of noise moves them, so on a
+# picture that hardly changes the vertices still jump from frame to frame -- and on a Vectrex
+# each vertex is a brighter dot, where the beam waits while the next stroke is set up. Seen
+# on the console (2026-11-29): Bad Apple at 30 fps "with the vertices showing, and moving".
+# Malban's player shows none: every stroke of his is the same length, so the dots are
+# spread evenly and read as the line itself. So: the frame is traced at UPSCALE times its
+# size, blurred first (a smooth edge, not a staircase), and each contour is cut into strokes
+# of one length, starting from its topmost point (what changes least from frame to frame).
+UPSCALE = 4
+
+
+def smooth_contours(gray, args):
+    """The frame's contours, smoothed and at UPSCALE times the resolution (Nx2 float arrays,
+    in the original pixels), with their areas in original pixels."""
+    big = cv2.resize(gray, None, fx=UPSCALE, fy=UPSCALE, interpolation=cv2.INTER_CUBIC)
+    if args.smooth > 0:
+        big = cv2.GaussianBlur(big, (0, 0), args.smooth * UPSCALE)
+    bw = frame_to_mask(big, args.mode, args.threshold, args.invert,
+                       args.dark, args.light, args.canny_lo, args.canny_hi)
+    contours, _ = cv2.findContours(bw, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+    out = []
+    for c in contours:
+        area = cv2.contourArea(c) / (UPSCALE * UPSCALE)
+        out.append((area, c.reshape(-1, 2).astype(np.float64) / UPSCALE))
+    out.sort(key=lambda t: -t[0])
+    return out
+
+
+def resample_closed(pts, step):
+    """A closed contour cut into strokes of (as nearly as fits) `step` pixels, starting from
+    its topmost point (leftmost of those)."""
+    start = min(range(len(pts)), key=lambda i: (pts[i][1], pts[i][0]))
+    pts = np.roll(pts, -start, axis=0)
+    ring = np.vstack([pts, pts[:1]])
+    seg = np.hypot(np.diff(ring[:, 0]), np.diff(ring[:, 1]))
+    perim = float(seg.sum())
+    if perim <= 0:
+        return pts[:1]
+    n = max(3, int(round(perim / step)))
+    at = np.linspace(0.0, perim, n, endpoint=False)
+    cum = np.concatenate([[0.0], np.cumsum(seg)])
+    x = np.interp(at, cum, ring[:, 0])
+    y = np.interp(at, cum, ring[:, 1])
+    return np.stack([x, y], axis=1)
+
+
 def build_frame(gray, args):
     """One frame → list of {x0,y0,x1,y1,i} segments, honouring the budget."""
     # Optional crop (remove a letterbox / on-screen border) BEFORE tracing.
@@ -134,6 +181,32 @@ def build_frame(gray, args):
         c = args.crop
         gray = gray[c:gray.shape[0] - c, c:gray.shape[1] - c]
     h, w = gray.shape
+    if args.step > 0:
+        segs = []
+        shapes = [(a, resample_closed(c, args.step)) for a, c in smooth_contours(gray, args) if a >= args.min_area]
+        # THE SAME ORDER EVERY FRAME. Largest first is an order that changes whenever two
+        # shapes are of a size, and on a Vectrex where a shape lands depends a little on what
+        # was drawn before it (the integrators drift): a still picture trembled. When all of
+        # the frame fits the budget, top to bottom, left to right, by each shape's first point
+        # (its topmost); only when it does not are the largest kept first.
+        if sum(len(p) for _, p in shapes) <= args.budget:
+            shapes.sort(key=lambda t: (round(t[1][0][1]), round(t[1][0][0])))
+        for area, pts in shapes:
+            n = len(pts)
+            if n < 2:
+                continue
+            for i in range(n):
+                p0, p1 = pts[i], pts[(i + 1) % n]
+                if args.border_margin >= 0 and on_same_border(p0, p1, w, h, args.border_margin):
+                    continue
+                x0, y0 = map_point(p0[0], p0[1], w, h)
+                x1, y1 = map_point(p1[0], p1[1], w, h)
+                if x0 == x1 and y0 == y1:
+                    continue
+                segs.append({"x0": x0, "y0": y0, "x1": x1, "y1": y1, "i": args.intensity})
+                if len(segs) >= args.budget:
+                    return segs
+        return segs
     contours = frame_to_contours(gray, args.mode, args.threshold, args.invert,
                                  args.dark, args.light, args.canny_lo, args.canny_hi)
     # Largest contours first (drop tiny noise / stay within budget on the big shapes).
@@ -188,6 +261,11 @@ def main():
     ap.add_argument("--border-margin", type=int, default=2,
                     help="drop contour segments running along the frame edge within N px "
                          "(removes the screen-border artifact); -1 to disable")
+    ap.add_argument("--smooth", type=float, default=0.0,
+                    help="with --step: blur the frame by this many px before tracing (a steady edge)")
+    ap.add_argument("--step", type=float, default=0.0,
+                    help="cut each contour into strokes of this many px, all alike (instead of --epsilon's "
+                         "Douglas-Peucker): no vertex stands out, and they do not jump between frames")
     ap.add_argument("--max-frames", type=int, default=None, help="limit frames (for testing)")
     ap.add_argument("--start", type=float, default=0.0,
                     help="trim: start tracing at this timestamp (seconds)")

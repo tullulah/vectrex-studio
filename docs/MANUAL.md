@@ -694,6 +694,8 @@ Recorded music and effects off the SD card, out of the UVMC2's audio jack — th
 | `JUKEBOX_MODE(m)` | How much of each frame the card may take: 0 a screen (~6 ms, the default), 1 play (~2 ms), 2 a loading screen (~15 ms) |
 | `JUKEBOX_PROGRESS()` | 0..256: the effects pack, then the first track's head, loaded; 256 = ready (a loading bar) |
 | `JUKEBOX_LIVE()` | 1 while a track is playing or loading out of the jack |
+| `JUKEBOX_POS(fps)` | How far the track playing has got, as a frame number at `fps`: the clock a vector movie follows, so its picture keeps time with the song (`DRAW_RECORDING("clip", 0, 0, 128, JUKEBOX_POS(15))`). 0 until the track's start is in and while nothing plays |
+| `LOAD_RECORDING("name")` | A recording read off the card instead of carried in the image (a vectorised video is megabytes): the compiler writes it as `<dir>/<NAME>.VRT` (build/card/, for the card or the package) and this reads it into the cartridge's PSRAM. Call it every frame until it says 256 (0..255 while it loads, a loading bar; -1 not on the card); `DRAW_RECORDING` draws nothing for it until then. The name is the file's: up to 8 letters, digits or `_`. Load it before the music starts: while it loads the card is its alone. The C backend only (`[uvm2] backend = "c"`) |
 | `JUKEBOX_REPORT()` | One line of what the audio path is doing (jack, PSRAM, card, slots), as a string for the text builtins |
 | `MUSIC_TRACK("ID"[, resume])` | Play `<dir>/ID.PCM`, cross-fading from the one playing; the same track carries on, so it is safe every frame. `""` fades to silence. resume 1: a track still in memory comes back where it was left, not from the top |
 | `SFX_PCM(group, voice[, gain, loop])` | A clip of `group` on `voice` (it cuts what that voice played); gain 256 = full (0 = full), loop 1 for a hum. Returns 1 if it plays |
@@ -703,6 +705,8 @@ Recorded music and effects off the SD card, out of the UVMC2's audio jack — th
 | `LISTENER(x, y, z, fx, fz)` | Where the listener is (usually the camera) and its heading on the floor, for the placed sounds |
 
 The jukebox's string arguments (`JUKEBOX_DIR`, `MUSIC_TRACK`) must be literals: a `const` holding a string compiles to a number there, and the card finds nothing. A new track starts at full volume when nothing was playing; it cross-fades only from another.
+
+A track gets 3 MB of the cartridge's PSRAM (2 MB on the debug cartridge). A program with no `SFX.PCM` lends its first track the effects' room too: 5 MB (3.5 MB), a whole song at the jack's own 32 kHz. `tools/audio2jack` makes a track from any audio or video file.
 
 ### Saving to the card (uvm2)
 

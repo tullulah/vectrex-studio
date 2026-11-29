@@ -223,6 +223,8 @@ const BUILTINS: &[Builtin] = &[
     Builtin { name: "JUKEBOX_DIR", c_fn: "vpyj_dir", args: &[Str], optional: 0, group: Juke },
     Builtin { name: "JUKEBOX_MODE", c_fn: "vpyj_mode", args: &[Int], optional: 0, group: Juke },
     Builtin { name: "JUKEBOX_LIVE", c_fn: "jukebox_live", args: &[], optional: 0, group: Juke },
+    Builtin { name: "JUKEBOX_POS", c_fn: "jukebox_pos", args: &[Int], optional: 0, group: Juke },
+    Builtin { name: "LOAD_RECORDING", c_fn: "vpyj_rec_load", args: &[Str], optional: 0, group: Juke },
     Builtin { name: "JUKEBOX_PROGRESS", c_fn: "jukebox_boot_progress", args: &[], optional: 0, group: Juke },
     Builtin { name: "JUKEBOX_REPORT", c_fn: "jukebox_report", args: &[], optional: 0, group: Juke },
     Builtin { name: "MUSIC_TRACK", c_fn: "vpyj_track", args: &[Str, Int], optional: 1, group: Juke },

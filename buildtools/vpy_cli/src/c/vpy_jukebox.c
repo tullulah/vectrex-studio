@@ -44,6 +44,65 @@ __attribute__((naked, weak)) void vpyx_call(void)
 
 static char s_dir[17] = "";        /* the card folder (JUKEBOX_DIR) */
 
+/* ── RECORDINGS ON THE CARD (LOAD_RECORDING) ──────────────────────────────────────────────
+ * A vectorised video is megabytes, and a .um2 runs from the UVMC2's SRAM: vpy_cli writes such a
+ * recording to the card as <dir>/<NAME>.VRT (the same bytes a linked one has) and this reads it
+ * into the PSRAM, from the top down; the music's slots take what is left below it (slot_cap).
+ * Loading one has the card to itself, so a program waits for it before it starts its music.
+ * DRAW_RECORDING draws the loaded copy (vpyj_rec), and nothing while it loads. */
+#define NREC 4
+enum { RC_FREE, RC_LOAD, RC_READY, RC_FAILED };
+typedef struct { char name[9]; int state; uint32_t off, size, len; } rec_t;
+static rec_t s_rec[NREC];
+static int s_rec_loading = -1;
+static uint32_t s_rec_low = 0xFFFFFFFFu;  /* the lowest recording's offset in the PSRAM area; none yet */
+static int rec_find(const char *name)
+{
+    for (int k = 0; k < NREC; k++) {
+        if (s_rec[k].state == RC_FREE) continue;
+        int i = 0;
+        while (i < 8 && name[i] && s_rec[k].name[i] == name[i]) i++;
+        if (i == 8 ? 1 : (name[i] == 0 && s_rec[k].name[i] == 0)) return k;
+    }
+    return -1;
+}
+static int rec_new(const char *name, int state)
+{
+    for (int k = 0; k < NREC; k++)
+        if (s_rec[k].state == RC_FREE) {
+            int i = 0;
+            for (; i < 8 && name[i]; i++) s_rec[k].name[i] = name[i];
+            s_rec[k].name[i] = 0;
+            s_rec[k].state = state; s_rec[k].len = s_rec[k].size = s_rec[k].off = 0;
+            return k;
+        }
+    return -1;
+}
+/* 256 in, 0..255 loading, -1 not on the card (or no room, or no PSRAM) */
+static int32_t rec_progress(int k)
+{
+    const rec_t *r = &s_rec[k];
+    if (r->state == RC_READY) return 256;
+    if (r->state == RC_FAILED) return -1;
+    return r->size ? (int32_t)((uint64_t)r->len * 255u / r->size) : 0;
+}
+/* The same answer without asking for it: -2 when nothing has asked for it yet (for a report,
+   which must not start a load before the program has said where its folder is). */
+int32_t vpyj_rec_status(const char *name)
+{
+    const int k = rec_find(name);
+    return k < 0 ? -2 : rec_progress(k);
+}
+/* "<dir>/<NAME>.VRT": the name in capitals, as vpy_cli wrote it */
+static void rec_path(char *path, const char *name)
+{
+    int k = 0;
+    for (int j = 0; s_dir[j] && k < 16; j++) path[k++] = s_dir[j];
+    if (k) path[k++] = '/';
+    for (int j = 0; name[j] && j < 8; j++) path[k++] = (char)(name[j] >= 'a' && name[j] <= 'z' ? name[j] - 32 : name[j]);
+    path[k++] = '.'; path[k++] = 'V'; path[k++] = 'R'; path[k++] = 'T'; path[k] = 0;
+}
+
 int32_t jukebox_play(const char *id);
 int  jukebox_live(void);
 const char *jukebox_report(void);
@@ -100,13 +159,25 @@ static int same(const char *a, const char *b)
 static void copy_id(char *d, const char *s) { int k = 0; while (s[k] && k < 15) d[k] = s[k], k++; d[k] = 0; }
 
 /* ── WHERE A SLOT'S BYTES ARE: the PSRAM on the cartridge, the host's buffer elsewhere ── */
-#if defined(UVM2_PICO_RUNTIME)
+#if defined(UVM2_PICO_RUNTIME) || defined(UVM2_USB_JACK)
+#if defined(UVM2_USB_JACK) && !defined(UVM2_PICO_RUNTIME)
+/* THE DEBUG CART (rp2350-sdk, its jack is USB headphones): the game's image is at the PSRAM's
+ * start (0x11000000) and a romset comes down from its top, so the slots start 1 MB in:
+ * A 2 MB, the effects 1.5 MB, B 2 MB, up to 6.5 MB. */
+#ifndef JB_PSRAM
+#define JB_PSRAM ((uintptr_t)0x15100000u)
+#endif
+static const uint32_t BASE[2] = { 0x000000u, 0x380000u };   /* from JB_PSRAM */
+#define JB_SLOT_CAP 0x200000u
+#else
 /* THROUGH THE UNCACHED ALIAS: writing through the cached window corrupts what is written
  * (uvm2_draw.c measured it). Slot A below the romset (4 MB in), slot B above it. */
 #ifndef JB_PSRAM
 #define JB_PSRAM ((uintptr_t)0x15000000u)  /* (a desktop test of this loader puts it in its own memory) */
 #endif
 static const uint32_t BASE[2] = { 0x000000u, 0x500000u };   /* from JB_PSRAM */
+#define JB_SLOT_CAP 0x300000u
+#endif
 static uint8_t pu8(int s, uint32_t o) { return *(const volatile uint8_t *)(JB_PSRAM + BASE[s] + o); }
 #else
 static const unsigned char *s_mem[2];
@@ -184,7 +255,11 @@ typedef struct { uint32_t base, n, pos, step, frac; int32_t pred; int idx, gain,
 static voice_t s_v[NVOICE];
 static int s_sfx;                 /* 0 not asked, 1 loading, 2 ready, 3 none */
 static uint32_t s_sfx_len, s_seed = 12345u;
-#if defined(UVM2_PICO_RUNTIME)
+#if defined(UVM2_USB_JACK) && !defined(UVM2_PICO_RUNTIME)
+#define SFX_BASE (JB_PSRAM + 0x200000u)     /* between slot A and slot B (the cart's layout above) */
+#define SFX_CAP  0x180000u
+static uint8_t sx8(uint32_t o) { return *(const volatile uint8_t *)(SFX_BASE + o); }
+#elif defined(UVM2_PICO_RUNTIME)
 #define SFX_BASE (JB_PSRAM + 0x300000u)     /* 2 MB from slot A's end to slot B's start. The romset (4 MB in) lies inside:
                                      the loader only uses it at boot, before any of this is read */
 #define SFX_CAP  0x200000u
@@ -194,6 +269,54 @@ static unsigned char *s_sfx_mem;
 static uint8_t sx8(uint32_t o) { return s_sfx_mem && o < s_sfx_len ? s_sfx_mem[o] : 0; }
 #endif
 static uint32_t sx16(uint32_t o) { return (uint32_t)sx8(o) | (uint32_t)sx8(o + 1) << 8; }
+#if defined(UVM2_PICO_RUNTIME) || defined(UVM2_USB_JACK)
+/* HOW MUCH OF A TRACK FITS IN ITS SLOT. With no effects pack on the card (s_sfx 3), slot A
+   has the room up to slot B's start, the pack's included: 5 MB on the UVMC2, 3.5 MB on the
+   debug cart, against the 3 and 2 a slot has otherwise. A whole song at the jack's own rate
+   (Bad Apple, 3:39 at 32 kHz, 3.5 MB) fits then; it did not in a slot. Asked while loading,
+   when the pack has been looked for (jukebox_update does that first). */
+static uint32_t slot_cap(int s)
+{
+    uint32_t cap = (s == 0 && s_sfx == 3) ? BASE[1] : JB_SLOT_CAP;
+    if (s_rec_low != 0xFFFFFFFFu) {               /* not into a recording loaded above */
+        if (BASE[s] >= s_rec_low) return 0;
+        if (BASE[s] + cap > s_rec_low) cap = s_rec_low - BASE[s];
+    }
+    return cap;
+}
+/* WHERE THE RECORDINGS GO: under the USB monitor's window (0x157C0000) on both cartridges, and the
+   same address on a PiTrex (its "PSRAM" is that window over its own RAM, pitrex/uvm2_pitrex_main.c) */
+#define REC_TOP   (0x157C0000u - (uint32_t)JB_PSRAM)
+#define REC_FLOOR 0x100000u                       /* a megabyte at least left to the music */
+static int rec_place(int k, uint32_t size)
+{
+    uint32_t top = s_rec_low == 0xFFFFFFFFu ? REC_TOP : s_rec_low;
+    if (!size || size > top || ((top - size) & ~3u) < REC_FLOOR) return 0;
+    s_rec[k].off = (top - size) & ~3u;
+    s_rec[k].size = size;
+    s_rec_low = s_rec[k].off;
+    return 1;
+}
+const unsigned char *vpyj_rec(const char *name)
+{
+    const int k = rec_find(name);
+    return k >= 0 && s_rec[k].state == RC_READY ? (const unsigned char *)(JB_PSRAM + s_rec[k].off) : 0;
+}
+#elif defined(__EMSCRIPTEN__)
+/* THE BROWSER: the card's files are in the module's own file system (the web build preloads
+   them, emcc --preload-file into game.data), so a recording is read whole from there into the
+   heap, on the first call -- the player needs nothing new. */
+static unsigned char *s_rec_mem[NREC];
+const unsigned char *vpyj_rec(const char *name)
+{
+    const int k = rec_find(name);
+    return k >= 0 && s_rec[k].state == RC_READY ? s_rec_mem[k] : 0;
+}
+#else
+/* No cartridge PSRAM here (a host build): a recording on the card is not loaded, and
+   DRAW_RECORDING draws nothing for it. */
+const unsigned char *vpyj_rec(const char *name) { (void)name; return 0; }
+#endif
 static uint32_t sx32(uint32_t o) { return sx16(o) | sx16(o + 2) << 16; }
 
 int jukebox_sfx(int group, int voice, int gain, int loop)
@@ -312,6 +435,27 @@ static void render_lr(int16_t *outl, int16_t *outr, int n)
 }
 void jukebox_render(int16_t *out, int n) { render_lr(out, 0, n); }   /* mono, for the tests */
 
+/* JUKEBOX_POS(fps): how far the track playing has got, as a frame number at `fps` -- the
+   clock a vector movie follows, so its picture keeps time with the song instead of drifting
+   from it (a frame drawn late does not push the music back). 0 until the track's head is in
+   and while nothing plays; a looping track counts again from its loop point. */
+/* WHAT IS HEARD, NOT WHAT WAS WRITTEN. The decoder's position runs ahead of the speaker by what
+   waits in the jack (the UVMC2's ring keeps ~48 ms; uvm2_jack_queued), and the list built this
+   frame is on the screen one frame later. Both are taken into account, so the frame chosen is
+   the one for the moment it is seen: the picture went 2-3 frames ahead of the music without
+   it (Daniel, 2026-11-29). Weak: an SDK without uvm2_jack_queued still links, uncorrected. */
+extern int uvm2_jack_queued(void) __attribute__((weak));
+#define SHOWN_LATER_HZ 50u                 /* the list is replayed during the next frame */
+int32_t jukebox_pos(int fps)
+{
+    if (fps <= 0 || !playable(s_cur) || !s_src_hz[s_cur]) return 0;
+    const uint32_t hz = s_src_hz[s_cur];
+    const uint32_t queued = uvm2_jack_queued ? (uint32_t)uvm2_jack_queued() : 0u;
+    int64_t pos = (int64_t)s_slot[s_cur].pos - (int64_t)((uint64_t)queued * hz / s_out_hz) + hz / SHOWN_LATER_HZ;
+    if (pos < 0) pos = 0;
+    return (int32_t)((uint64_t)pos * (uint32_t)fps / hz);
+}
+
 /* the slot a new track goes into: never the one playing; one already holding it is reused */
 static int slot_for(const char *id)
 {
@@ -359,13 +503,56 @@ static void bring_up(void)
     if (uvm2_psram_ready != 1) { uvm2_qmi_bring_up(); uvm2_psram_ready = uvm2_psram_init(); }
     s_ram = uvm2_psram_ready == 1;
     if (s_ram) uvm2_psram_enable_xip();
-    s_slot[0].cap = 0x300000u; s_slot[1].cap = 0x300000u;
+    s_slot[0].cap = JB_SLOT_CAP; s_slot[1].cap = JB_SLOT_CAP;
+}
+
+static uvm2_sd_file s_rfile;                       /* the recording loading */
+
+int32_t vpyj_rec_load(const char *name)
+{
+    if (!s_tried) bring_up();
+    int k = rec_find(name);
+    if (k >= 0) return rec_progress(k);
+    if (s_rec_loading >= 0) return 0;               /* one at a time: this one waits its turn */
+    if (!s_ram) { rec_new(name, RC_FAILED); return -1; }
+    k = rec_new(name, RC_LOAD);
+    if (k < 0) return -1;
+    char path[40];
+    rec_path(path, name);
+    s_rfile.ok = 0;
+    if (!uvm2_sd_open(path, &s_rfile) || !rec_place(k, s_rfile.len)) {
+        uvm2_sd_close(&s_rfile);
+        s_rec[k].state = RC_FAILED;
+        return -1;
+    }
+    s_rec_loading = k;
+    return 0;
+}
+
+/* a loading screen's share of the frame (JB_BOOT's), into the PSRAM */
+static void rec_step(void)
+{
+    rec_t *r = &s_rec[s_rec_loading];
+    static unsigned char buf[SLICE];
+    const uint32_t t0 = time_us_32();
+    do {
+        uint32_t want = r->size - r->len;
+        if (want > SLICE) want = SLICE;
+        if (!want) { r->state = RC_READY; break; }
+        const uint32_t got = uvm2_sd_next(&s_rfile, buf, want);
+        if (!got) { r->state = RC_FAILED; break; }
+        volatile uint8_t *p = (volatile uint8_t *)(JB_PSRAM + r->off + r->len);
+        for (uint32_t i = 0; i < got; i++) p[i] = buf[i];
+        r->len += got;
+    } while (time_us_32() - t0 < 15000u);
+    if (r->state != RC_LOAD) { uvm2_sd_close(&s_rfile); s_rec_loading = -1; }
 }
 
 int32_t jukebox_play(const char *id)
 {
     if (!s_tried) bring_up();
     if (!s_jack || !s_ram) return 0;
+    if (s_rec_loading >= 0) return 0;               /* the card is the recording's until it is in */
     if (!id || !*id) { s_old = s_cur; s_cur = -1; s_fade = 0; s_want[0] = 0; return 0; }
     if (s_cur >= 0 && same(s_slot[s_cur].id, id) && s_slot[s_cur].state != SL_DEAD) return 0;
     for (int k = 0; k < 2; k++) if (s_slot[k].state == SL_DEAD && same(s_slot[k].id, id)) return 0;   /* not on the card */
@@ -437,8 +624,9 @@ int jukebox_boot_progress(void)
 void jukebox_update(int mode)
 {
     if (!s_tried) bring_up();
+    if (s_rec_loading >= 0) rec_step();             /* a recording first, jack or no jack */
     if (!s_jack) return;
-    if (s_sfx == 0 && s_ram) {
+    if (s_sfx == 0 && s_ram && s_rec_loading < 0) {
         char path[40];
         int k = 0;
         for (int j = 0; s_dir[j] && k < 16; j++) path[k++] = s_dir[j];
@@ -452,7 +640,8 @@ void jukebox_update(int mode)
        the frame has nothing else to do (JB_BOOT), and are never read again. */
     static unsigned char tmp[SLICE];
     const uint32_t budget = mode == JB_BOOT ? 15000u : mode == JB_PLAY ? 1700u : 6000u;
-    if (s_sfx == 1) {                               /* the effects: all of them, into PSRAM */
+    if (s_rec_loading >= 0) { }                     /* the card is the recording's this frame */
+    else if (s_sfx == 1) {                          /* the effects: all of them, into PSRAM */
         const uint32_t t0 = time_us_32();
         do {
             uint32_t want = s_sfx_len + SLICE <= SFX_CAP ? SLICE : SFX_CAP - s_sfx_len;
@@ -475,7 +664,8 @@ void jukebox_update(int mode)
             uint32_t kbs = s_kbs ? s_kbs : 200u;
             if (!first && (spent >= budget || budget - spent < slice * 1000u / kbs)) break;
             uint32_t want = slice;
-            if (t->len + want > t->cap) want = t->cap - t->len;
+            const uint32_t cap = slot_cap(s_loading);
+            if (t->len + want > cap) want = cap - t->len;
             uint32_t a = time_us_32();
             uint32_t got = want ? uvm2_sd_next(&s_file, tmp, want) : 0;
             uint32_t us = time_us_32() - a;
@@ -501,6 +691,215 @@ void jukebox_update(int mode)
     }
 }
 
+#elif defined(UVM2_USB_JACK)
+/* ── THE DEBUG CART: USB headphones for the jack, the BIOS for the card ──────────────────
+ * The same slots, decoder and mix as the UVMC2. What differs is the card: a read is the BIOS's,
+ * done in the executor's gap between lists (rp2350-sdk/uvm2_cart_file.h), so the loads are
+ * ASYNCHRONOUS -- one request in flight, started one frame and collected a later one, straight
+ * into the PSRAM -- where the UVMC2 reads a time budget's worth on the game's own core. A
+ * synchronous read here would stop the game for a list every time.
+ * The headphones are waited for at boot (bounded): without them JUKEBOX_LIVE() is 0 and the
+ * program keeps its PSG sounds, as on a UVMC2 set to SOUND VECTREX. */
+#include "uvm2_jack.h"
+#include "uvm2_cart_file.h"
+
+static int s_tried, s_jack, s_ram, s_loading = -1;
+static char s_tpath[40], s_spath[40];             /* the track loading, the effects */
+static uint32_t s_tsize, s_ssize;                 /* their sizes on the card */
+static int s_pend;                                /* 0 none, 1 the effects, 2 the track */
+static uint32_t s_pend_n;
+static int s_pend_slot;
+#define CHUNK (16u * 1024u)                       /* two of the BIOS's gaps (16 blocks each) */
+
+extern volatile int32_t uvm2_setting_audio;   /* sdk_rp2350.c: the OPTIONS screen's SOUND */
+static void bring_up(void)
+{
+    s_tried = 1;
+    s_jack = uvm2_setting_audio ? 0 : (uvm2_jack_init() && uvm2_jack_usb_wait());
+    s_ram = 1;                                    /* the BIOS brought the PSRAM up */
+    s_slot[0].cap = JB_SLOT_CAP; s_slot[1].cap = JB_SLOT_CAP;
+}
+
+static void card_path(char *path, const char *name, const char *ext)
+{
+    int k = 0;
+    for (int j = 0; s_dir[j] && k < 16; j++) path[k++] = s_dir[j];
+    if (k) path[k++] = '/';
+    for (int j = 0; name[j] && k < 34; j++) path[k++] = name[j];
+    for (int j = 0; ext[j] && k < 39; j++) path[k++] = ext[j];
+    path[k] = 0;
+}
+
+static char s_rpath[40];                          /* the recording loading */
+
+int32_t vpyj_rec_load(const char *name)
+{
+    if (!s_tried) bring_up();
+    int k = rec_find(name);
+    if (k >= 0) return rec_progress(k);
+    if (s_rec_loading >= 0 || s_pend) return 0;     /* one at a time, and the card free */
+    k = rec_new(name, RC_LOAD);
+    if (k < 0) return -1;
+    uint32_t size = 0;
+    rec_path(s_rpath, name);
+    if (!uvm2_cart_file_open(s_rpath, &size) || !rec_place(k, size)) { s_rec[k].state = RC_FAILED; return -1; }
+    s_rec_loading = k;
+    return 0;
+}
+
+/* the recording's read in flight, collected; the next one asked for (pend 3) */
+static void rec_step(void)
+{
+    rec_t *r = &s_rec[s_rec_loading];
+    if (s_pend == 3) {
+        const int q = uvm2_cart_read_poll();
+        if (q > 0) return;
+        s_pend = 0;
+        if (q < 0) { r->state = RC_FAILED; s_rec_loading = -1; return; }
+        r->len += s_pend_n;
+    }
+    if (s_pend) return;
+    uint32_t want = r->size - r->len;
+    if (want > 4u * CHUNK) want = 4u * CHUNK;
+    if (!want) { r->state = RC_READY; s_rec_loading = -1; return; }
+    if (uvm2_cart_read_start(s_rpath, r->len, (void *)(JB_PSRAM + r->off + r->len), want) == 0) { s_pend = 3; s_pend_n = want; }
+    else { r->state = RC_FAILED; s_rec_loading = -1; }
+}
+
+/* a read in flight finishes before its slot is given to something else */
+static void settle(void)
+{
+    if (!s_pend || s_pend == 3) return;             /* (the recording's is never taken over) */
+    while (uvm2_cart_read_poll() > 0) { }
+    s_pend = 0;
+}
+
+int32_t jukebox_play(const char *id)
+{
+    if (!s_tried) bring_up();
+    if (!s_jack) return 0;
+    if (s_rec_loading >= 0) return 0;               /* the card is the recording's until it is in */
+    if (!id || !*id) { s_old = s_cur; s_cur = -1; s_fade = 0; s_want[0] = 0; return 0; }
+    if (s_cur >= 0 && same(s_slot[s_cur].id, id) && s_slot[s_cur].state != SL_DEAD) return 0;
+    for (int k = 0; k < 2; k++) if (s_slot[k].state == SL_DEAD && same(s_slot[k].id, id)) return 0;   /* not on the card */
+    int s = slot_for(id);
+    int reuse = s_slot[s].state != SL_IDLE && s_slot[s].state != SL_DEAD && !s_slot[s].partial && same(s_slot[s].id, id);
+    if (!reuse) {
+        settle();
+        if (s_loading >= 0 && s_loading != s) {     /* dropped half way: it may play out its fade */
+            s_slot[s_loading].partial = 1;
+            s_slot[s_loading].state = s_slot[s_loading].len >= HEAD ? SL_DONE : SL_IDLE;
+        }
+        s_loading = -1;
+        card_path(s_tpath, id, ".PCM");
+        if (!uvm2_cart_file_open(s_tpath, &s_tsize)) { copy_id(s_slot[s].id, id); s_slot[s].state = SL_DEAD; return 0; }
+        s_loading = s;
+    }
+    start_in(s, id, reuse);
+    return 0;
+}
+
+int jukebox_live(void)
+{
+    return s_jack && s_cur >= 0 && s_slot[s_cur].state != SL_DEAD;
+}
+
+static char *put_num(char *q, uint32_t v)
+{
+    char t[10]; int n = 0;
+    do t[n++] = (char)('0' + v % 10), v /= 10; while (v && n < 10);
+    while (n) *q++ = t[--n];
+    return q;
+}
+static char *put_str(char *q, const char *a) { while (*a) *q++ = *a++; return q; }
+const char *jukebox_report(void)
+{
+    static char b[96];
+    char *q = b;
+    q = put_str(q, "USB "); q = put_num(q, (uint32_t)s_jack);
+    q = put_str(q, " SFX "); q = put_num(q, (uint32_t)s_sfx);
+    for (int s = 0; s < 2; s++) {
+        *q++ = ' '; *q++ = s ? 'B' : 'A'; q = put_num(q, (uint32_t)s_slot[s].state);
+        *q++ = ' '; q = put_num(q, s_slot[s].len / 1024u); *q++ = 'K';
+    }
+    q = put_str(q, " OUT "); q = put_num(q, s_seen_hz);
+    *q = 0;
+    return b;
+}
+
+int jukebox_boot_progress(void)
+{
+    if (!s_tried) return 0;
+    if (!s_jack) return 256;                        /* no headphones: nothing to load */
+    if (s_sfx == 0) return 0;
+    if (s_sfx == 1) return s_ssize ? (int)((uint64_t)s_sfx_len * 220u / s_ssize) : 0;
+    if (s_cur < 0 || s_slot[s_cur].state == SL_DEAD || playable(s_cur)) return 256;
+    return 220 + (int)(s_slot[s_cur].len * 36u / HEAD);
+}
+
+void jukebox_update(int mode)
+{
+    /* THE CARD'S SHARE OF EACH GAP, the UVMC2's budgets: on the loading screen most of the frame
+       (nothing moves), between screens some, in play the 1.5 ms the picture does not notice */
+    static int s_mode = -1;
+    if (s_rec_loading >= 0) mode = JB_BOOT;         /* a recording loading is a loading screen */
+    if (mode != s_mode) { s_mode = mode; uvm2_cart_set_gap_us(mode == JB_BOOT ? 15000u : mode == JB_PLAY ? 1500u : 6000u); }
+    if (!s_tried) bring_up();
+    if (s_rec_loading >= 0) rec_step();             /* a recording first, headphones or none */
+    if (!s_jack) return;
+    if (s_rec_loading >= 0) goto pump;             /* the card is the recording's this frame */
+    if (s_sfx == 0) {
+        card_path(s_spath, "SFX", ".PCM");
+        s_sfx = uvm2_cart_file_open(s_spath, &s_ssize) ? 1 : 3;
+    }
+    /* the read in flight: collected when the BIOS has done it */
+    if (s_pend == 1 || s_pend == 2) {
+        const int r = uvm2_cart_read_poll();
+        if (r == 0) {
+            if (s_pend == 1) s_sfx_len += s_pend_n;
+            else s_slot[s_pend_slot].len += s_pend_n;
+            s_pend = 0;
+        } else if (r < 0) {
+            if (s_pend == 1) s_sfx = 3;
+            else if (s_pend_slot == s_loading) {
+                s_slot[s_loading].state = s_slot[s_loading].len >= HDR ? SL_DONE : SL_DEAD;
+                s_loading = -1;
+            }
+            s_pend = 0;
+        }
+    }
+    /* the next one: the effects first, all of them, then the track that is loading */
+    if (!s_pend) {
+        if (s_sfx == 1) {
+            uint32_t want = s_ssize - s_sfx_len;
+            if (want > CHUNK) want = CHUNK;
+            if (s_sfx_len + want > SFX_CAP) want = SFX_CAP - s_sfx_len;
+            if (!want) s_sfx = s_sfx_len > 8u && sx8(0) == 'R' && sx8(1) == 'J' && sx8(2) == 'S' && sx8(3) == 'X' ? 2 : 3;
+            else if (uvm2_cart_read_start(s_spath, s_sfx_len, (void *)(SFX_BASE + s_sfx_len), want) == 0) { s_pend = 1; s_pend_n = want; }
+            else s_sfx = 3;
+        } else if (s_loading >= 0) {
+            slot_t *t = &s_slot[s_loading];
+            uint32_t want = s_tsize - t->len;
+            if (want > CHUNK) want = CHUNK;
+            const uint32_t cap = slot_cap(s_loading);
+            if (t->len + want > cap) want = cap - t->len;
+            if (!want) { t->state = t->len >= HDR ? SL_DONE : SL_DEAD; s_loading = -1; }
+            else if (uvm2_cart_read_start(s_tpath, t->len, (void *)(JB_PSRAM + BASE[s_loading] + t->len), want) == 0) {
+                s_pend = 2; s_pend_n = want; s_pend_slot = s_loading;
+            } else { t->state = t->len >= HDR ? SL_DONE : SL_DEAD; s_loading = -1; }
+        }
+    }
+pump:;
+    int n = uvm2_jack_space();
+    while (n > 0) {
+        int16_t bl[96], br[96];
+        const int k = n > 96 ? 96 : n;
+        render_lr(bl, br, k);
+        uvm2_jack_write_lr(bl, br, k);
+        n -= k;
+    }
+}
+
 #elif defined(__EMSCRIPTEN__)
 /* ── THE WEB AND THE IDE'S WASM SIMULATOR: the host hands over the card's files ──
  * The same protocol as kuroishi's stream.c, so the player that drives it
@@ -510,6 +909,7 @@ void jukebox_update(int mode)
  *   stream_host_music(bytes, n)             its bytes (0, 0: not on the card)
  *   stream_render(out, n)                   the mix, mono, at 32 kHz
  * Each track is copied into the slot's own buffer: the host frees what it gave. */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <emscripten/emscripten.h>
@@ -563,12 +963,33 @@ int32_t jukebox_play(const char *id)
     return 0;
 }
 int  jukebox_live(void) { return s_cur >= 0 && s_slot[s_cur].state != SL_DEAD; }
+int32_t vpyj_rec_load(const char *name)
+{
+    int k = rec_find(name);
+    if (k >= 0) return rec_progress(k);
+    if ((k = rec_new(name, RC_LOAD)) < 0) return -1;
+    char path[40];
+    rec_path(path, name);
+    FILE *f = fopen(path, "rb");
+    long n = -1;
+    if (f && fseek(f, 0, SEEK_END) == 0) n = ftell(f);
+    if (f && n > 0 && fseek(f, 0, SEEK_SET) == 0 && (s_rec_mem[k] = (unsigned char *)malloc((size_t)n)) != 0
+        && fread(s_rec_mem[k], 1, (size_t)n, f) == (size_t)n) {
+        s_rec[k].size = s_rec[k].len = (uint32_t)n;
+        s_rec[k].state = RC_READY;
+    } else {
+        s_rec[k].state = RC_FAILED;
+    }
+    if (f) fclose(f);
+    return rec_progress(k);
+}
 const char *jukebox_report(void) { return ""; }
 int  jukebox_boot_progress(void) { return 256; }   /* nothing to wait for: the host feeds it */
 void jukebox_update(int mode) { (void)mode; }       /* the host pulls the mix (stream_render) */
 
 #else
 /* Not on the cartridge runtime: silence (the program keeps its PSG sounds). */
+int32_t vpyj_rec_load(const char *name) { (void)name; return -1; }
 int32_t jukebox_play(const char *id) { (void)id; return 0; }
 int  jukebox_live(void) { return 0; }
 const char *jukebox_report(void) { return ""; }

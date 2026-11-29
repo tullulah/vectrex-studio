@@ -2142,6 +2142,7 @@ fn build_rp2350_c(
 
     let build_dir = project_dir.join("build");
     std::fs::create_dir_all(&build_dir)?;
+    write_card_files(&build_dir, &c.card_files)?;
     let project_name: String = output.as_ref()
         .and_then(|p| p.file_stem()).and_then(|s| s.to_str()).map(|s| s.to_string())
         .or_else(|| vpyproj_project_name(&input.to_path_buf()))
@@ -2209,14 +2210,43 @@ fn build_rp2350_c(
         defs.push(format!("VPYX_SCENES={}", used.scenes.len().max(1)));
         println!("  {} 3D: {} + bridge, {} mesh(es), {} scene(s)", "✓".green(), layers.join(", "), used.meshes.len(), used.scenes.len());
     }
+    // THE JACK OUT OF USB HEADPHONES (rp2350-sdk/rp2350_jack.c + uvm2_usbaudio.c, as uvm2.mk's
+    // RP2350_USB_AUDIO=1): the debug cart has no DAC, but its USB-C hosts headphones. Both files
+    // include the pico-sdk's headers (none of its code), so the pico-sdk the uvm2 target uses
+    // is looked for; without one, or an SDK without the files, the jukebox stays silent here and
+    // the program keeps its PSG sounds (JUKEBOX_LIVE() is 0).
+    let mut usb_jack: Option<Vec<PathBuf>> = None;
     if vpy_codegen::arm::three_d::uses_jukebox(unified) {
-        // The cartridge has no audio jack: vpy_jukebox.c outside the .um2 runtime is silent,
-        // and a program falls back to its PSG sounds (JUKEBOX_LIVE() is 0).
         let juke = build_dir.join("vpy_jukebox.c");
         std::fs::write(&juke, VPY_JUKEBOX_C).with_context(|| format!("Failed to write {}", juke.display()))?;
         srcs.push(sdk_source(&juke.canonicalize().unwrap_or(juke), sdk_opt.as_deref(), &build_dir)?);
         defs.push(vpy_codegen::arm::three_d::Group::Juke.define().to_string());
-        println!("  {} jukebox: silent on this cartridge (no audio jack); the PSG sounds play", "note:".yellow());
+        let pico = pico::resolve_pico_sdk(
+            std::env::var_os("UVM2_PICO_SDK").map(PathBuf::from),
+            std::env::var_os("PICO_SDK_PATH").map(PathBuf::from),
+            pico::default_pico_home().as_deref(),
+            &pico::pico_sdk_version_for(&sdk_root),
+        ).ok().or_else(|| Some(sdk_root.join("..").join("third_party").join("pico-sdk"))
+            .filter(|d| d.join(pico::PICO_TOOLCHAIN_FILE).is_file()));
+        let have_files = rp2350_sdk.join("rp2350_jack.c").exists() && uvm2_sdk.join("uvm2_usbaudio.c").exists()
+            && rp2350_sdk.join("uvm2_cart_file.h").exists();
+        match pico {
+            Some(pico) if have_files => {
+                let mut inc = vec![rp2350_sdk.join("pico_bare")];
+                for part in ["src/common", "src/rp2350", "src/rp2_common"] {
+                    if let Ok(rd) = std::fs::read_dir(pico.join(part)) {
+                        let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path().join("include"))
+                            .filter(|d| d.is_dir()).collect();
+                        dirs.sort();
+                        inc.extend(dirs);
+                    }
+                }
+                defs.push("UVM2_USB_JACK".to_string());
+                println!("  {} jukebox: out of USB headphones (pico-sdk headers: {})", "✓".green(), pico.display());
+                usb_jack = Some(inc);
+            }
+            _ => println!("  {} jukebox: silent on this cartridge (no pico-sdk, or an SDK without rp2350_jack.c / uvm2_cart_file.h); the PSG sounds play", "note:".yellow()),
+        }
     }
     if vpy_codegen::arm::three_d::uses_save(unified) {
         // The debug cartridge's BIOS has no write path to the card: the table lasts the session.
@@ -2255,6 +2285,27 @@ fn build_rp2350_c(
     }
     for i in &incs { cmd.arg(format!("-I{}", i.display())); }
     for d in &defs { cmd.arg(format!("-D{d}")); }
+    // the USB jack's two files on their own: they need the pico-sdk's headers, and the USB driver
+    // UVM2_DUAL_CORE and its ring's lead (uvm2.mk: RP2350_USB_AHEAD), which nothing else may see
+    if let Some(pico_incs) = &usb_jack {
+        for (src, extra, obj) in [
+            (rp2350_sdk.join("rp2350_jack.c"), vec![], "rp2350_jack.o"),
+            (uvm2_sdk.join("uvm2_usbaudio.c"), vec!["UVM2_DUAL_CORE", "UVM2_USBAUDIO_AHEAD=2048"], "usbaudio.o"),
+        ] {
+            let o = build_dir.join(obj);
+            let mut c = Command::new(&gcc);
+            c.args(["-mthumb", "-mcpu=cortex-m33", "-mfloat-abi=softfp", "-mfpu=fpv5-sp-d16", "-fno-math-errno",
+                    "-O2", "-g", "-ffreestanding", "-ffunction-sections", "-fdata-sections", "-fno-common", "-c"]);
+            for i in incs.iter().chain(pico_incs.iter()) { c.arg(format!("-I{}", i.display())); }
+            for d in defs.iter().map(|d| d.as_str()).chain(extra.into_iter()) { c.arg(format!("-D{d}")); }
+            c.arg(&src).arg("-o").arg(&o);
+            let r = c.output().map_err(|e| anyhow::anyhow!("could not run {}: {e}", gcc.display()))?;
+            if !r.status.success() {
+                return Err(anyhow::anyhow!("rp2350 USB jack ({}) failed:\n{}", src.display(), String::from_utf8_lossy(&r.stderr)));
+            }
+            cmd.arg(&o);
+        }
+    }
     cmd.args(&srcs).args(["-lgcc", "-o"]).arg(&elf_path);
     if verbose {
         println!("  {} {:?}", "$".dimmed(), cmd);
@@ -2395,6 +2446,7 @@ fn cmd_build_uvm2(input: &PathBuf, output: Option<PathBuf>, verbose: bool) -> Re
         let c = vpy_codegen::cgen::generate_c(&unified, &assets)
             .map_err(|e| anyhow::anyhow!("UVM2 C codegen failed:\n{e}"))?;
         println!("  {} Generated {} bytes of C", "✓".green(), c.c_source.len());
+        write_card_files(&project_dir.join("build"), &c.card_files)?;
         vpy_codegen::GeneratedASM {
             asm_source: c.c_source,
             bank_config: bank_config.clone(),
@@ -3021,6 +3073,23 @@ fn sdk_source(path: &Path, opt: Option<&str>, build_dir: &Path) -> Result<PathBu
         path.display()))
         .with_context(|| format!("Failed to write {}", wrap.display()))?;
     Ok(wrap.canonicalize().unwrap_or(wrap))
+}
+
+/// The files the program reads off the SD card that the compiler makes (cgen: the recordings
+/// LOAD_RECORDING names), under build/card/ at their path on the card -- the folder a
+/// project's card files are copied from (and packed into its .uvp's gamedata/).
+fn write_card_files(build_dir: &Path, files: &[(String, Vec<u8>)]) -> Result<()> {
+    for (at, bytes) in files {
+        let path = build_dir.join("card").join(at);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        if std::fs::read(&path).ok().as_deref() != Some(bytes.as_slice()) {
+            std::fs::write(&path, bytes).with_context(|| format!("Failed to write {}", path.display()))?;
+        }
+        println!("  {} for the card: build/card/{at} ({} bytes)", "✓".green(), bytes.len());
+    }
+    Ok(())
 }
 
 /// A key of the `[uvm2]` section of a .vpyproj (`backend = "c"`).

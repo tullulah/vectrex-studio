@@ -30,6 +30,37 @@ pub struct GeneratedC {
     pub c_source: String,
     /// The program calls a jukebox builtin (vpy_jukebox.c goes in).
     pub uses_jukebox: bool,
+    /// Files for the SD card, by their path on it ("VRECPLAY/BADAPPLE.VRT"): the recordings the
+    /// program reads off the card (LOAD_RECORDING) instead of carrying them in its image.
+    pub card_files: Vec<(String, Vec<u8>)>,
+}
+
+/// THE RECORDINGS THAT LIVE ON THE CARD: the ones a LOAD_RECORDING("name") names. They are not
+/// linked into the image -- a whole vectorised video is megabytes, and a .um2 runs from the
+/// UVMC2's SRAM -- but written as `<JUKEBOX_DIR>/<NAME>.VRT` for the card, in the same bytes
+/// the linked table has, and loaded into the cartridge's PSRAM at run time (vpy_jukebox.c,
+/// vpyj_rec_load). DRAW_RECORDING then draws the loaded copy, and nothing while it loads.
+/// Returns (the card folder, the names). The file name is the recording's, so it must be one
+/// the card's 8.3 reader finds.
+fn card_recordings(module: &Module) -> Result<(String, BTreeSet<String>), String> {
+    let (mut dir, mut names, mut bad) = (String::new(), BTreeSet::new(), Vec::new());
+    crate::m6809::ast_walk::for_each_call(module, |c| {
+        if let [Expr::StringLit(s)] = c.args.as_slice() {
+            if c.name.eq_ignore_ascii_case("JUKEBOX_DIR") {
+                dir = s.clone();
+            } else if c.name.eq_ignore_ascii_case("LOAD_RECORDING") {
+                if s.is_empty() || s.len() > 8 || !s.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+                    bad.push(format!("LOAD_RECORDING(\"{s}\"): the recording's name is its file on the card (NAME.VRT): up to 8 letters, digits or _"));
+                } else {
+                    names.insert(s.clone());
+                }
+            }
+        }
+    });
+    if !bad.is_empty() {
+        return Err(bad.join("\n"));
+    }
+    Ok((dir, names))
 }
 
 #[derive(Clone)]
@@ -1361,11 +1392,23 @@ pub fn generate_c(module: &Module, assets: &[AssetInfo]) -> Result<GeneratedC, S
         let r = crate::instrres::InstrResource::load(&path).map_err(|e| format!("instrument \"{name}\": {e}"))?;
         asset_c.push_str(&bytes_c(&format!("{}_instr", asset_sym(name)), &r.compile_to_bytes()));
     }
-    for name in &g.recs {
+    let (card_dir, card_recs) = card_recordings(module)?;
+    let mut card_files = Vec::new();
+    if !card_recs.is_empty() {
+        asset_c.push_str("const unsigned char *vpyj_rec(const char *name);   /* vpy_jukebox.c: a recording loaded off the card, 0 until it is in */\n");
+    }
+    for name in g.recs.iter().chain(card_recs.iter()).collect::<BTreeSet<_>>() {
         let path = path_of(AssetType::Recording, name).ok_or_else(|| format!("recording \"{name}\" not found"))?;
         let text = std::fs::read_to_string(&path).map_err(|e| format!("recording \"{name}\": {e}"))?;
         let b = crate::vrec_chain::compile_vrec_json_to_rom_table(&text).map_err(|e| format!("recording \"{name}\": {e}"))?;
-        asset_c.push_str(&bytes_c(&format!("{}_vrec", asset_sym(name)), &b));
+        if card_recs.contains(name) {
+            let file = format!("{}.VRT", name.to_uppercase());
+            let at = if card_dir.is_empty() { file } else { format!("{card_dir}/{file}") };
+            let _ = writeln!(asset_c, "#define {}_vrec vpyj_rec(\"{name}\")   /* on the card: {at} ({} bytes) */", asset_sym(name), b.len());
+            card_files.push((at, b));
+        } else {
+            asset_c.push_str(&bytes_c(&format!("{}_vrec", asset_sym(name)), &b));
+        }
     }
     for name in &vec_names {
         let path = path_of(AssetType::Vector, name).ok_or_else(|| format!("vector \"{name}\" not found"))?;
@@ -1424,5 +1467,5 @@ pub fn generate_c(module: &Module, assets: &[AssetInfo]) -> Result<GeneratedC, S
         c.push_str("    F_LOOP();\n");
     }
     c.push_str("}\n\nextern void vpyf_install(void);   /* vpy_fault.c: a HardFault that writes its registers and SRAM to the card */\n\nint main(void)\n{\n    vpyf_install();\n    vpy_run(vpy_setup, vpy_loop);\n    return 0;\n}\n");
-    Ok(GeneratedC { c_source: c, uses_jukebox })
+    Ok(GeneratedC { c_source: c, uses_jukebox, card_files })
 }
